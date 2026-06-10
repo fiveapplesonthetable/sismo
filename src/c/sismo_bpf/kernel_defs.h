@@ -42,6 +42,7 @@ struct task_struct {
   int pid;
   int tgid;
   char comm[16];
+  struct task_struct *real_parent;
 } __attribute__((preserve_access_index));
 
 // perf_event program context. We forward it to bpf_get_stack and read `addr`

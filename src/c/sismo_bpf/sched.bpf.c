@@ -149,6 +149,28 @@ static __always_inline __u32 target_tgid(void) {
   return t ? *t : 0;
 }
 
+// True if `task` is the target process or one of its descendants — walks up the
+// real_parent chain (bounded). Lets `sismo record -- <cmd>` profile the whole
+// process tree the workload forks (workers, helper procs, re-execs), matching
+// perf's inherit behavior, instead of only the launcher's own pid. Without this
+// a server like a trace-processor pool — whose CPU work lives in forked worker
+// processes — records zero samples even though the tree is busy.
+static __always_inline bool task_in_target_tree(struct task_struct *task,
+                                                __u32 tgt) {
+#pragma unroll
+  for (int i = 0; i < 24; i++) {
+    if (!task)
+      break;
+    if ((__u32)BPF_CORE_READ(task, tgid) == tgt)
+      return 1;
+    struct task_struct *parent = BPF_CORE_READ(task, real_parent);
+    if (parent == task)
+      break;  // pid 1 is its own real_parent
+    task = parent;
+  }
+  return 0;
+}
+
 // Read every counter slot on the current CPU, diff against last_pe, advance
 // last_pe (always — even for non-target threads, to keep future deltas exact).
 // Slots with no parked event read back an error and yield a 0 delta.
@@ -212,29 +234,36 @@ static __always_inline struct sismo_counters *credit(struct task_struct *t,
 SEC("tp_btf/sched_switch")
 int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
              struct task_struct *next) {
-  struct sismo_counters dc;
+  // Zero-init: read_advance() early-returns without writing dc when the
+  // (verifier-nullable) last_pe lookup is null; credit() then reads dc, which
+  // the 6.8+ verifier rejects as an uninitialized stack read (R9 !read_ok).
+  struct sismo_counters dc = {};
   read_advance(&dc);
 
-  __u32 tgt = target_tgid();
-  __u32 tgid = BPF_CORE_READ(prev, tgid);
-  if (tgt != 0 && tgid != tgt)
-    return 0;
-
-  // Credit keeps the per-thread cumulative exact across run boundaries; the
-  // value is carried out by the next timer-tick PerfSample, so no emit here.
+  // Credit every thread's cycle delta to its own per-thread storage,
+  // unconditionally — the target-subtree filter lives at sample emission
+  // (on_tick), so a process the workload forks already has accurate counters by
+  // the time it is first sampled, and this hot per-switch path stays a cheap
+  // unconditional update. The value is carried out by the next timer-tick
+  // PerfSample, so no emit here.
   credit(prev, &dc);
   return 0;
 }
 
 SEC("perf_event")
 int on_tick(struct bpf_perf_event_data *ctx) {
-  struct sismo_counters dc;
+  // Zero-init: read_advance() early-returns without writing dc when the
+  // (verifier-nullable) last_pe lookup is null; credit() then reads dc, which
+  // the 6.8+ verifier rejects as an uninitialized stack read (R9 !read_ok).
+  struct sismo_counters dc = {};
   read_advance(&dc);
 
   struct task_struct *cur = bpf_get_current_task_btf();
   __u32 tgt = target_tgid();
   __u32 tgid = BPF_CORE_READ(cur, tgid);
-  if (tgt != 0 && tgid != tgt)
+  // Emit for the target process and everything in its subtree (the workers it
+  // forks), matching `perf record`'s inherit behavior — not just the exact pid.
+  if (tgt != 0 && !task_in_target_tree(cur, tgt))
     return 0;
 
   struct sismo_counters *tc = credit(cur, &dc);
@@ -256,8 +285,13 @@ int on_tick(struct bpf_perf_event_data *ctx) {
       nr_kernel = SISMO_MAX_KERNEL_STACK;
     // A real bounded loop, not #pragma unroll: resolve_ksym inlines a ringbuf
     // reserve + bpf_snprintf, so 64 unrolled copies blow the 512-byte BPF stack.
-    for (int i = 0; i < SISMO_MAX_KERNEL_STACK && i < nr_kernel; i++)
-      ks->id[i] = resolve_ksym(ks->addr[i]);
+    // Mask the index so the 6.8+ verifier can prove the map-value access stays
+    // in bounds (it loses the i<64 bound through the i<nr_kernel conjunction).
+    for (int i = 0; i < SISMO_MAX_KERNEL_STACK && i < nr_kernel; i++) {
+      __u32 j = (__u32)i & (SISMO_MAX_KERNEL_STACK - 1);
+      barrier_var(j);  // stop clang folding j back to i + strength-reducing
+      ks->id[j] = resolve_ksym(ks->addr[j]);
+    }
   }
 
   struct sismo_sample_rec *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
@@ -280,8 +314,11 @@ int on_tick(struct bpf_perf_event_data *ctx) {
     e->counters[s] = tc->v[s];
   long n = bpf_get_stack(ctx, e->stack, sizeof(e->stack), BPF_F_USER_STACK);
   e->hdr.nr_frames = (n > 0) ? (__u32)(n / 8) : 0;
-  for (int i = 0; i < SISMO_MAX_KERNEL_STACK; i++)
-    e->kernel_ids[i] = (ks && i < nr_kernel) ? ks->id[i] : 0;
+  for (int i = 0; i < SISMO_MAX_KERNEL_STACK; i++) {
+    __u32 j = (__u32)i & (SISMO_MAX_KERNEL_STACK - 1);
+    barrier_var(j);
+    e->kernel_ids[j] = (ks && i < nr_kernel) ? ks->id[j] : 0;
+  }
   bpf_ringbuf_submit(e, 0);
   return 0;
 }
